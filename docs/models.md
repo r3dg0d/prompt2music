@@ -43,8 +43,8 @@ made here.
   before every download and records (with your acceptance time) in the model's
   `manifest.json`.
 * **Non-commercial**: MusicGen (CC-BY-NC-4.0) and YuE2 (CC-BY-NC-4.0 with extra
-  creator terms). Set `general.allow_noncommercial_models = false` to stop
-  `--model auto` from picking them.
+  creator terms). Set `general.allow_noncommercial_models = false` to prevent
+  their selection or loading, even when the model is explicitly requested.
 * **Conditional / gated**: Stable Audio 3 uses the Stability AI Community
   License (free below a revenue threshold; larger organisations need an
   enterprise licence). The Hugging Face repos may require accepting the licence

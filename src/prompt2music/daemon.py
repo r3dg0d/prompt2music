@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 import traceback
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +47,7 @@ def execute_job(cfg: MusicConfig, engine: Engine, store: JobStore, job: JobRecor
                 on_progress: Any = None) -> JobRecord:
     """Run one claimed job to a final state. Never raises for job failures."""
     from prompt2music import service
+    from prompt2music.library import Library
 
     log = JobLog(store.log_path(job.id))
     log(f"start {job.kind} model={job.model} source={job.source}")
@@ -54,11 +56,16 @@ def execute_job(cfg: MusicConfig, engine: Engine, store: JobStore, job: JobRecor
 
     def monitor() -> None:
         watcher = JobStore()
-        while not done.wait(0.5):
-            if watcher.cancel_requested(job.id) or (stopping is not None and stopping.is_set()):
-                log("cancellation requested; stopping inference")
-                engine.cancel(cancel_grace)
-                return
+        try:
+            while not done.wait(0.5):
+                current = watcher.get(job.id)
+                if current.cancel_requested or (stopping is not None and stopping.is_set()):
+                    if current.status in ("loading", "running") and not done.is_set():
+                        log("cancellation requested; stopping inference")
+                        engine.cancel(cancel_grace)
+                    return
+        finally:
+            watcher.conn.close()
 
     last = [0.0]
 
@@ -72,27 +79,49 @@ def execute_job(cfg: MusicConfig, engine: Engine, store: JobStore, job: JobRecor
             if fraction is None:
                 log(message)
 
-    def stage(name: str) -> None:
+    def checkpoint() -> None:
         if store.cancel_requested(job.id) or (stopping is not None and stopping.is_set()):
-            raise CancelledError(f"cancelled before stage {name}")
+            raise CancelledError("cancelled before artifact publication")
+
+    def stage(name: str) -> None:
+        checkpoint()
         store.update(job.id, status=name)
         log(f"stage {name}")
         if on_progress is not None:
             on_progress(None, name)
 
+    def complete(result: dict[str, Any]) -> None:
+        mem = (result or {}).get("memory") or {}
+        resolved = (result or {}).get("model") if isinstance((result or {}).get("model"), str) \
+            else job.model
+        store.update(job.id, status="completed", result=result, progress=1.0, message="done",
+                     model=resolved,
+                     generation_seconds=(result or {}).get("generation_seconds"),
+                     gpu_peak_mb=mem.get("cuda_peak_allocated_mb"),
+                     worker_pid=(engine.loaded.client.pid if engine.loaded else None))
+
+    def commit_artifacts(publish: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+        with store.publication(job.id):
+            checkpoint()
+            result = publish()
+            complete(result)
+            return result
+
     thread = threading.Thread(target=monitor, daemon=True)
     thread.start()
     try:
-        if store.cancel_requested(job.id):
-            raise CancelledError("cancelled before start")
+        checkpoint()
         params = job.params
         if job.kind == "generate":
             result = service.run_generate(cfg, engine, params, job_id=job.id, progress=progress,
-                                          on_stage=stage, max_input_bytes=max_input)
+                                          on_stage=stage, max_input_bytes=max_input,
+                                          checkpoint=checkpoint, commit=commit_artifacts,
+                                          library=Library(store.conn))
         elif job.kind == "separate":
-            stage("running")
             result = service.run_separate(cfg, engine, params, job_id=job.id,
-                                          progress=progress, max_input_bytes=max_input)
+                                          progress=progress, max_input_bytes=max_input,
+                                          on_stage=stage, checkpoint=checkpoint,
+                                          commit=commit_artifacts)
         elif job.kind == "load":
             stage("loading")
             result = engine.load(get_model(params["model"]), device=params.get("device"),
@@ -126,14 +155,8 @@ def execute_job(cfg: MusicConfig, engine: Engine, store: JobStore, job: JobRecor
             result = run_benchmark(cfg, engine, params, progress=progress)
         else:
             raise MusicError(f"unknown job kind {job.kind}")
-        mem = (result or {}).get("memory") or {}
-        resolved = (result or {}).get("model") if isinstance((result or {}).get("model"), str) \
-            else job.model
-        store.update(job.id, status="completed", result=result, progress=1.0, message="done",
-                     model=resolved,
-                     generation_seconds=(result or {}).get("generation_seconds"),
-                     gpu_peak_mb=mem.get("cuda_peak_allocated_mb"),
-                     worker_pid=(engine.loaded.client.pid if engine.loaded else None))
+        if job.kind not in ("generate", "separate"):
+            complete(result)
         log("completed")
     except CancelledError as exc:
         reason = "daemon stopping" if stopping is not None and stopping.is_set() else str(exc)

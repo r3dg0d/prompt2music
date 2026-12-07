@@ -141,6 +141,7 @@ def test_gpu_lock_is_exclusive(music_env):
 # -- engine + worker subprocess ------------------------------------------------------
 @pytest.fixture()
 def engine(cfg):
+    cfg.set("hardware.device", "cpu")
     eng = Engine(cfg)
     yield eng
     eng.unload()

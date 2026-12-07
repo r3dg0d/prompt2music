@@ -1,0 +1,12 @@
+{
+  "name": "Prompt2Music Projects",
+  "description": "Inspect a local cue timeline or existing WAV without generating or playing audio.",
+  "version": "1.0.0",
+  "icon": "library_music",
+  "category": "tools",
+  "main": "ProjectWidget.qml",
+  "iris": { "main": "ProjectCard.qml", "slots": ["island.desktop"] },
+  "ii": { "main": "ProjectCard.qml", "slots": ["sidebar.left", "sidebar.right"] },
+  "waffle": { "main": "ProjectCard.qml" },
+  "defaultSize": { "width": 270, "height": 56 }
+}

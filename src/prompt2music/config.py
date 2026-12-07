@@ -56,7 +56,7 @@ SCHEMA: dict[str, dict[str, Key]] = {
         "quality": Key(str, "balanced", "Preference used by --model auto",
                        choices=("fast", "balanced", "best")),
         "allow_noncommercial_models": Key(
-            bool, True, "Let --model auto pick non-commercial-licensed checkpoints"),
+            bool, True, "Allow generation or loading with non-commercial-only checkpoints"),
     },
     "hardware": {
         "device": Key(str, "auto", "auto, cpu, cuda, cuda:N or mps",

@@ -130,6 +130,12 @@ class MusicGenBackend(MusicBackend):
             proc_kwargs.update(audio=batch_audio, sampling_rate=self.sample_rate)
             prompt_samples = mono.shape[-1]
         inputs = self.processor(**proc_kwargs).to(self.device)
+        if "input_values" in inputs:
+            # The processor returns float32 audio. Encodec's convolution
+            # needs it to match its weights when MusicGen is loaded in mixed
+            # precision. Leave tokenizer IDs and padding masks untouched.
+            inputs["input_values"] = inputs["input_values"].to(
+                dtype=self.model.audio_encoder.dtype)
         start_len = 0
         if "decoder_input_ids" in inputs:
             start_len = inputs["decoder_input_ids"].shape[-1]
@@ -179,28 +185,41 @@ class MusicGenBackend(MusicBackend):
 
     def _extend(self, texts: list[str], audio: Any, seconds: float,
                 request: GenerationRequest, cancel: CancelToken,
-                progress: ProgressCallback, done: float, span: float) -> Any:
+                progress: ProgressCallback, done: float, span: float,
+                seam_frames: list[int] | None = None) -> Any:
         """Windowed continuation of ``audio`` (batch, ch, samples) by ``seconds``."""
         import numpy as np
 
         sr = self.sample_rate
-        target = audio.shape[-1] + int(round(seconds * sr))
-        overlap = CROSSFADE_SECONDS
-        produced = 0.0
-        step_new = WINDOW_SECONDS - CONTEXT_SECONDS
-        while produced < seconds - 1e-6:
+        remaining = round(seconds * sr)
+        total_frames = remaining
+        overlap_max = int(CROSSFADE_SECONDS * sr)
+        step_new = int((WINDOW_SECONDS - CONTEXT_SECONDS) * sr)
+        context_size = int(CONTEXT_SECONDS * sr)
+        while remaining > 0:
             cancel.raise_if_cancelled()
-            chunk = min(step_new, seconds - produced)
-            ctx = audio[..., -int(CONTEXT_SECONDS * sr):]
+            chunk = min(step_new, remaining)
+            overlap = min(overlap_max, audio.shape[-1])
+            if seam_frames is not None and overlap:
+                seam_frames.append(audio.shape[-1])
+            needed = chunk + overlap
+            frac_done = 1 - remaining / total_frames
+            ctx = audio[..., -context_size:]
             pieces = []
             for b in range(len(texts)):
-                piece = self._run([texts[b]], ctx[b], chunk + overlap, request, cancel, progress,
-                                  done + span * produced / seconds, span * chunk / seconds)
+                piece = self._run([texts[b]], ctx[b], needed / sr, request, cancel, progress,
+                                  done + span * frac_done, span * chunk / total_frames)
+                actual = piece.shape[-1]
+                if actual != needed:
+                    raise GenerationError(
+                        f"MusicGen continuation decoded {actual} samples; expected {needed}",
+                        hint="try a different generation duration or use a shorter source clip",
+                    )
                 piece = self._match_loudness(ctx[b], piece[0])
                 pieces.append(self._crossfade_join(audio[b], piece, sr))
             audio = np.stack(pieces)
-            produced += chunk
-        return audio[..., :target]
+            remaining -= chunk
+        return audio
 
     # -- entry point -------------------------------------------------------
     def _generate(self, request: GenerationRequest, output_dir: Path,
@@ -212,6 +231,8 @@ class MusicGenBackend(MusicBackend):
         torch.manual_seed(seed)
         texts = [request.prompt] * request.batch_size
         progress(0.0, "preparing")
+        seam_frames: list[int] = []
+        offset = 0
         if request.task is Task.CONTINUE:
             assert request.input_audio is not None
             source, rate = read_wav(request.input_audio)
@@ -222,9 +243,10 @@ class MusicGenBackend(MusicBackend):
 
             audio = np.stack([src] * request.batch_size)
             audio = self._extend(texts, audio, request.duration, request, cancel, progress,
-                                 0.0, 1.0)
+                                 0.0, 1.0, seam_frames)
             if request.extra.get("only_new"):
-                audio = audio[..., src.shape[-1]:]
+                offset = src.shape[-1]
+                audio = audio[..., offset:]
         else:
             melody = None
             if request.melody_audio is not None:
@@ -236,7 +258,7 @@ class MusicGenBackend(MusicBackend):
             audio = self._run(texts, melody, first, request, cancel, progress, 0.0, span)
             if request.duration > first:
                 audio = self._extend(texts, audio, request.duration - first, request, cancel,
-                                     progress, span, 1.0 - span)
+                                     progress, span, 1.0 - span, seam_frames)
         progress(1.0, "writing audio")
         base = request.output_path or (output_dir / "musicgen.wav")
         outputs = []
@@ -247,4 +269,8 @@ class MusicGenBackend(MusicBackend):
                                           frames / self.sample_rate, seed))
         return GenerationResult(outputs, self.model_id, 0.0,
                                 {"seed": seed, "frame_rate": self.frame_rate,
-                                 "guidance_scale": request.guidance or 3.0})
+                                 "guidance_scale": request.guidance or 3.0,
+                                 "stitch_seams_seconds": [
+                                     (frame - offset) / self.sample_rate
+                                     for frame in seam_frames if frame > offset
+                                 ]})

@@ -10,7 +10,9 @@ post-processing are recorded separately in the track sidecar.
 from __future__ import annotations
 
 import os
+import re
 import shutil
+import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -19,11 +21,12 @@ from pathlib import Path
 from typing import Any
 
 from prompt2music import audio, paths
+from prompt2music._shared.metadata import write_sidecar
 from prompt2music._shared.output import slugify
 from prompt2music.backends.base import GenerationRequest, Task, check_request_against
 from prompt2music.config import MusicConfig
 from prompt2music.engine import Engine
-from prompt2music.errors import InvalidRequestError
+from prompt2music.errors import InvalidRequestError, MusicError
 from prompt2music.library import Library
 from prompt2music.manager import ModelManager
 from prompt2music.prompts import enhance, fold_controls_into_prompt
@@ -184,7 +187,9 @@ def _final_paths(cfg: MusicConfig, params: dict[str, Any], prepared: Prepared,
         name = stem if count == 1 else f"{stem}-{i + 1}"
         candidate = base_dir / f"{name}.{fmt}"
         n = 2
-        while candidate.exists() and not params.get("overwrite"):
+        while not params.get("overwrite") and (
+            os.path.lexists(candidate) or os.path.lexists(str(candidate) + ".json")
+        ):
             candidate = base_dir / f"{name}-v{n}.{fmt}"
             n += 1
         results.append(candidate)
@@ -239,9 +244,13 @@ def run_generate(cfg: MusicConfig, engine: Engine, params: dict[str, Any], *,
                  job_id: str | None = None, progress: ProgressFn | None = None,
                  on_stage: Callable[[str], None] | None = None,
                  library: Library | None = None,
-                 max_input_bytes: int | None = None) -> dict[str, Any]:
+                 max_input_bytes: int | None = None,
+                 checkpoint: Callable[[], None] | None = None,
+                 commit: Callable[[Callable[[], dict[str, Any]]], dict[str, Any]] | None = None,
+                 ) -> dict[str, Any]:
     progress = progress or (lambda _f, _m: None)
     stage = on_stage or (lambda _s: None)
+    check = checkpoint or (lambda: None)
     prepared = prepare(cfg, params, manager=engine.manager)
     spec, request = prepared.spec, prepared.request
     workdir = paths.ensure(paths.cache_dir() / "work" / (job_id or f"fg-{os.getpid()}"))
@@ -265,71 +274,150 @@ def run_generate(cfg: MusicConfig, engine: Engine, params: dict[str, Any], *,
         if installed:
             revision = ",".join(f"{r}@{s[:12]}" for r, s in installed.manifest.revisions.items())
         lib = library or Library()
-        outputs = []
-        for item, src, dest in zip(data["outputs"], produced, finals, strict=True):
-            if src.suffix.lower() == dest.suffix.lower():
-                shutil.move(str(src), dest)
-            else:
-                audio.convert(src, dest, overwrite=True)
-                src.unlink(missing_ok=True)
-            ops = _post_process(dest, params)
-            expected = None
-            if request.task in (Task.TEXT_TO_MUSIC, Task.SONG) and spec.backend != "yue":
-                expected = request.duration
-            elif request.task is Task.CONTINUE:
-                base = converted.get("input_audio", {}).get("duration", 0.0)
-                expected = request.duration + (0.0 if params.get("only_new") else base)
-            checks = audio.validate_audio(dest, expected_duration=expected)
-            meta = checks["info"]
-            track = lib.add(
-                path=dest, prompt=prepared.prompt_used, model=spec.id, model_revision=revision,
-                task=request.task.value,
-                params={k: v for k, v in params.items() if v not in (None, {}, "")},
-                duration=meta["duration"], sample_rate=meta["sample_rate"],
-                channels=meta["channels"], seed=item.get("seed"), job_id=job_id,
-                generation={"backend": spec.backend, "device": load_info.get("device"),
-                            "precision": load_info.get("device_plan", {}).get("precision"),
-                            "generation_seconds": data.get("generation_seconds"),
-                            "negative_prompt": prepared.negative_prompt,
-                            "enhancement": prepared.enhancement},
-                post_processing=ops,
-            )
-            outputs.append({
-                "path": str(dest), "track_id": track["track_id"], "sidecar": track["sidecar"],
-                "duration": meta["duration"], "sample_rate": meta["sample_rate"],
-                "channels": meta["channels"], "seed": item.get("seed"),
-                "validation": {"ok": checks["ok"], "problems": checks["problems"],
-                               "peak_dbfs": checks["levels"]["max_volume_db"]},
-                "post_processing": ops,
-            })
-        gen_seconds = float(data.get("generation_seconds") or wall)
-        audio_seconds = sum(o["duration"] for o in outputs) or request.duration
-        mem = data.get("memory") or {}
-        return {
-            "job_id": job_id,
-            "model": spec.id,
-            "task": request.task.value,
-            "selection": prepared.selection.as_dict(),
-            "prompt": params.get("prompt"),
-            "prompt_used": prepared.prompt_used,
-            "negative_prompt": prepared.negative_prompt,
-            "enhancement": prepared.enhancement,
-            "outputs": outputs,
-            "generation_seconds": round(gen_seconds, 3),
-            "rtf": round(gen_seconds / audio_seconds, 4) if audio_seconds else None,
-            "load": {k: load_info.get(k) for k in ("load_seconds", "reused", "device",
-                                                   "worker_pid")},
-            "memory": mem,
-            "peak_rss_mb": data.get("peak_rss_mb"),
-            "inputs": converted,
-        }
+        if not finals:
+            raise MusicError("backend returned no audio outputs")
+        seam_times = (data.get("info") or {}).get("stitch_seams_seconds") or []
+        with tempfile.TemporaryDirectory(prefix=".prompt2music-pending-", dir=finals[0].parent
+                                         ) as scratch:
+            staging = Path(scratch)
+            prepared_outputs = []
+            for item, src, dest in zip(data["outputs"], produced, finals, strict=True):
+                check()
+                staged = staging / dest.name
+                if src.suffix.lower() == dest.suffix.lower():
+                    shutil.move(str(src), staged)
+                else:
+                    audio.convert(src, staged)
+                    src.unlink(missing_ok=True)
+                ops = _post_process(staged, params)
+                expected = None
+                if request.task in (Task.TEXT_TO_MUSIC, Task.SONG) and spec.backend != "yue":
+                    expected = request.duration
+                elif request.task is Task.CONTINUE:
+                    base = converted.get("input_audio", {}).get("duration", 0.0)
+                    expected = request.duration + (0.0 if params.get("only_new") else base)
+                checks = audio.validate_audio(staged, expected_duration=expected)
+                meta = checks["info"]
+                seam_checks = None
+                if seam_times:
+                    from prompt2music.seams import inspect
+
+                    try:
+                        seam_checks = inspect(staged, seam_times, meta=audio.AudioInfo(**meta))
+                    except MusicError as exc:
+                        seam_checks = {"ok": False, "error": str(exc), "seams": []}
+                seam_metadata = {"seam_checks": seam_checks} if seam_checks is not None else {}
+                check()
+                prepared_outputs.append((item, staged, dest, ops, checks, meta, seam_metadata))
+
+            installed_files: list[tuple[Path, Path | None, tuple[int, int]]] = []
+
+            def install(src: Path, dest: Path) -> None:
+                previous = None
+                current = src.stat()
+                if params.get("overwrite"):
+                    if os.path.lexists(dest):
+                        if dest.is_symlink() or not dest.is_file():
+                            raise InvalidRequestError(f"cannot replace non-regular output: {dest}")
+                        previous = staging / f".prior-{len(installed_files)}"
+                        os.link(dest, previous)
+                    os.replace(src, dest)
+                else:
+                    try:
+                        os.link(src, dest)
+                    except FileExistsError as exc:
+                        raise InvalidRequestError(f"output appeared while processing: {dest}") from exc
+                installed_files.append((dest, previous, (current.st_dev, current.st_ino)))
+
+            def sidecar_writer(dest: Path, metadata: dict[str, Any]) -> Path:
+                src = write_sidecar(staging / dest.name, metadata)
+                side = dest.with_suffix(dest.suffix + ".json")
+                install(src, side)
+                return side
+
+            def publish() -> dict[str, Any]:
+                outputs = []
+                for item, staged, dest, ops, checks, meta, seam_metadata in prepared_outputs:
+                    install(staged, dest)
+                    track = lib.add(
+                        path=dest, prompt=prepared.prompt_used, model=spec.id, model_revision=revision,
+                        task=request.task.value,
+                        params={k: v for k, v in params.items() if v not in (None, {}, "")},
+                        duration=meta["duration"], sample_rate=meta["sample_rate"],
+                        channels=meta["channels"], seed=item.get("seed"), job_id=job_id,
+                        generation={"backend": spec.backend, "device": load_info.get("device"),
+                                    "precision": load_info.get("device_plan", {}).get("precision"),
+                                    "generation_seconds": data.get("generation_seconds"),
+                                    "negative_prompt": prepared.negative_prompt,
+                                    "enhancement": prepared.enhancement, **seam_metadata},
+                        post_processing=ops, sidecar_writer=sidecar_writer,
+                    )
+                    outputs.append({
+                        "path": str(dest), "track_id": track["track_id"], "sidecar": track["sidecar"],
+                        "duration": meta["duration"], "sample_rate": meta["sample_rate"],
+                        "channels": meta["channels"], "seed": item.get("seed"),
+                        "validation": {"ok": checks["ok"], "problems": checks["problems"],
+                                       "peak_dbfs": checks["levels"]["max_volume_db"],
+                                       **seam_metadata},
+                        "post_processing": ops,
+                    })
+                gen_seconds = float(data.get("generation_seconds") or wall)
+                audio_seconds = sum(o["duration"] for o in outputs) or request.duration
+                mem = data.get("memory") or {}
+                return {
+                    "job_id": job_id,
+                    "model": spec.id,
+                    "task": request.task.value,
+                    "selection": prepared.selection.as_dict(),
+                    "prompt": params.get("prompt"),
+                    "prompt_used": prepared.prompt_used,
+                    "negative_prompt": prepared.negative_prompt,
+                    "enhancement": prepared.enhancement,
+                    "outputs": outputs,
+                    "generation_seconds": round(gen_seconds, 3),
+                    "rtf": round(gen_seconds / audio_seconds, 4) if audio_seconds else None,
+                    "load": {k: load_info.get(k) for k in ("load_seconds", "reused", "device",
+                                                           "worker_pid")},
+                    "memory": mem,
+                    "peak_rss_mb": data.get("peak_rss_mb"),
+                    "inputs": converted,
+                }
+
+            try:
+                if commit is not None:
+                    return commit(publish)
+                check()
+                lib.conn.execute("BEGIN IMMEDIATE")
+                try:
+                    result = publish()
+                    lib.conn.execute("COMMIT")
+                    return result
+                except BaseException:
+                    lib.conn.execute("ROLLBACK")
+                    raise
+            except BaseException:
+                for dest, previous, identity in reversed(installed_files):
+                    try:
+                        now = dest.lstat()
+                    except FileNotFoundError:
+                        continue
+                    if (now.st_dev, now.st_ino) == identity:
+                        if previous is not None:
+                            os.replace(previous, dest)
+                        else:
+                            dest.unlink()
+                raise
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 
 
 def run_separate(cfg: MusicConfig, engine: Engine, params: dict[str, Any], *,
                  job_id: str | None = None, progress: ProgressFn | None = None,
-                 max_input_bytes: int | None = None) -> dict[str, Any]:
+                 max_input_bytes: int | None = None,
+                 on_stage: Callable[[str], None] | None = None,
+                 checkpoint: Callable[[], None] | None = None,
+                 commit: Callable[[Callable[[], dict[str, Any]]], dict[str, Any]] | None = None,
+                 ) -> dict[str, Any]:
     spec = get_model(params.get("model") or "htdemucs")
     if spec.kind != "stems":
         raise InvalidRequestError(f"{spec.id} is not a stem-separation model")
@@ -338,27 +426,99 @@ def run_separate(cfg: MusicConfig, engine: Engine, params: dict[str, Any], *,
         raise InvalidRequestError(f"input not found: {src}")
     if max_input_bytes and src.stat().st_size > max_input_bytes:
         raise InvalidRequestError(f"{src} exceeds the input size limit")
+    check = checkpoint or (lambda: None)
+    stage = on_stage or (lambda _s: None)
     out_dir = Path(params.get("output_dir") or (cfg.output_dir / "stems" / slugify(src.stem)))
+    fmt = audio.format_for(Path("x.wav"), override=params.get("format") or "wav")
+    requested = params.get("stems")
+    if requested is not None and (
+        not isinstance(requested, list) or not requested or
+        any(not isinstance(n, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,40}", n)
+            for n in requested)
+    ):
+        raise InvalidRequestError("invalid requested stem names")
+    overwrite = bool(params.get("overwrite"))
     workdir = paths.ensure(paths.cache_dir() / "work" / (job_id or f"sep-{os.getpid()}"))
     try:
+        check()
         wav = audio.to_wav(src, workdir / "input.wav", sample_rate=44100, channels=2)
+        stage("loading")
         engine.load(spec, device=params.get("device"), on_status=progress)
-        data = engine.separate(spec, wav, workdir / "stems", params.get("stems"),
-                               on_progress=progress)
-        out_dir.mkdir(parents=True, exist_ok=True)
-        fmt = params.get("format") or "wav"
+        stage("running")
+        worker_output = workdir / "stems"
+        data = engine.separate(spec, wav, worker_output, requested, on_progress=progress)
+        stage("processing")
+        raw = data.get("stems")
+        if worker_output.is_symlink():
+            raise InvalidRequestError("backend returned an invalid stem work directory")
+        if not isinstance(raw, dict) or not raw or len(raw) > 16:
+            raise InvalidRequestError("backend returned an invalid set of separation stems")
+        if requested and set(raw) != set(requested):
+            raise InvalidRequestError("backend did not return the complete requested stem set")
         written = {}
-        for name, path in data["stems"].items():
+        planned = []
+        for name, path in raw.items():
+            if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,40}", name):
+                raise InvalidRequestError("backend returned an invalid stem name")
+            source = Path(path)
+            if (source.is_symlink() or not source.is_file()
+                    or not source.resolve().is_relative_to(worker_output.resolve())):
+                raise InvalidRequestError("backend returned a stem outside its work directory")
             dest = out_dir / f"{name}.{fmt}"
-            if dest.exists() and not params.get("overwrite"):
-                raise InvalidRequestError(f"{dest} exists (use --force)")
-            if fmt == "wav":
-                shutil.move(path, dest)
-            else:
-                audio.convert(Path(path), dest, overwrite=True)
+            if os.path.lexists(dest) and (not overwrite or dest.is_symlink() or not dest.is_file()):
+                raise InvalidRequestError(f"{dest} exists but cannot be replaced")
+            if source.resolve() == src.resolve() or dest.resolve() == src.resolve():
+                raise InvalidRequestError("separation cannot replace its own input")
+            planned.append((source, dest))
             written[name] = str(dest)
-        return {"job_id": job_id, "model": spec.id, "input": str(src), "output_dir":
-                str(out_dir), "stems": written, "seconds": data.get("seconds"),
-                "memory": data.get("memory")}
+        out_dir.mkdir(parents=True, exist_ok=True)
+        # Make conversion and filesystem preparation cancellable before touching final names.
+        with tempfile.TemporaryDirectory(prefix=".prompt2music-separate-", dir=out_dir) as scratch:
+            pending = Path(scratch)
+            for source, dest in planned:
+                check()
+                target = pending / dest.name
+                if fmt == "wav":
+                    shutil.move(source, target)
+                else:
+                    audio.convert(source, target)
+                if audio.info(target).duration <= 0:
+                    raise MusicError(f"{dest.name}: separated audio has no samples")
+            check()
+            installed: list[tuple[Path, Path | None, tuple[int, int]]] = []
+
+            def publish() -> dict[str, Any]:
+                for _, dest in planned:
+                    target = pending / dest.name
+                    inode = target.stat()
+                    old = None
+                    if overwrite:
+                        if os.path.lexists(dest):
+                            if dest.is_symlink() or not dest.is_file():
+                                raise InvalidRequestError(f"refusing to replace non-regular file: {dest}")
+                            old = pending / f".previous-{len(installed)}"
+                            os.link(dest, old)
+                        os.replace(target, dest)
+                    else:
+                        os.link(target, dest)
+                    installed.append((dest, old, (inode.st_dev, inode.st_ino)))
+                return {"job_id": job_id, "model": spec.id, "input": str(src), "output_dir":
+                        str(out_dir), "stems": written, "seconds": data.get("seconds"),
+                        "memory": data.get("memory")}
+
+            try:
+                return commit(publish) if commit is not None else publish()
+            except BaseException:
+                for dest, old, identity in reversed(installed):
+                    try:
+                        inode = dest.lstat()
+                    except FileNotFoundError:
+                        continue
+                    if (inode.st_dev, inode.st_ino) == identity:
+                        if old is None:
+                            dest.unlink()
+                        else:
+                            os.replace(old, dest)
+                raise
     finally:
         shutil.rmtree(workdir, ignore_errors=True)

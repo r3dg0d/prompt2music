@@ -47,7 +47,7 @@ def _server_class() -> Any:
             from mcp.server.fastmcp import FastMCP  # type: ignore[attr-defined]  # SDK v1
         except ImportError as exc:
             raise ConfigError("the MCP SDK is not installed",
-                              hint="pip install 'ai-media-cli[mcp]'") from exc
+                              hint="pip install 'prompt2music[mcp]'") from exc
         return FastMCP
 
 
@@ -62,9 +62,9 @@ def _tool_error_class() -> type[Exception]:
 
 
 def build_server(cfg: MusicConfig) -> Any:
+    cls = _server_class()
     from mcp.types import ToolAnnotations
 
-    cls = _server_class()
     try:
         server = cls(name="prompt2music", instructions=INSTRUCTIONS, version=__version__)
     except TypeError:  # SDK v1 FastMCP has no version argument
