@@ -33,6 +33,7 @@ def tiny_musicgen(tmp_path_factory):
 
 
 def test_musicgen_pipeline_text_long_form_and_continue(cfg, tiny_musicgen):
+    cfg.set("hardware.device", "cpu")
     ModelManager(cfg).import_local("musicgen-small", tiny_musicgen, license_accepted=True)
     engine = Engine(cfg)
     try:
@@ -45,11 +46,17 @@ def test_musicgen_pipeline_text_long_form_and_continue(cfg, tiny_musicgen):
         assert out["duration"] == pytest.approx(35.0, abs=0.01)  # windowed long-form
         assert out["validation"]["ok"], out["validation"]
         assert result["prompt_used"] == "ambient piano music, 70 BPM"
+        seam = out["validation"]["seam_checks"]["seams"][0]
+        assert seam["seam_seconds"] == 30
+        sidecar = json.loads(Path(out["sidecar"]).read_text())
+        assert sidecar["generation"]["seam_checks"] == out["validation"]["seam_checks"]
 
         cont = service.run_generate(cfg, engine, service.normalise_params(cfg, {
             "task": "continue", "prompt": "dark synth", "model": "musicgen-small",
             "duration": 5, "input_audio": out["path"], "continue_mode": "outro"}))
         assert cont["outputs"][0]["duration"] == pytest.approx(40.0, abs=0.01)
+        assert cont["outputs"][0]["validation"]["seam_checks"]["seams"][0][
+            "seam_seconds"] == 35
         assert "winding down" in cont["prompt_used"]
         assert cont["load"]["reused"] is True  # same warm worker
         side = json.loads(Path(cont["outputs"][0]["sidecar"]).read_text())

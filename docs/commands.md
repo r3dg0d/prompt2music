@@ -103,6 +103,7 @@ prompt2music stems separate song.wav --model htdemucs --output-dir stems/ [--ste
 ```bash
 prompt2music audio info song.wav [--loudness]
 prompt2music audio validate song.wav --expect-duration 30
+prompt2music --json audio validate song.wav --seam 30 --strict-seams
 prompt2music audio convert song.wav song.mp3 [--sample-rate 48000] [--channels 1] [--tag title=X]
 prompt2music audio normalize song.wav [--mode peak --target -1 | --mode loudness --target -14]
 prompt2music audio trim song.wav --start 10 --end 40
@@ -116,6 +117,21 @@ prompt2music audio waveform song.wav
 prompt2music audio spectrogram song.wav
 prompt2music audio tag song.flac artist=me album=demo
 ```
+
+`--seam SECONDS` is repeatable and inspects known joins without changing the
+file. It reports 100 ms RMS windows within two seconds of a join and flags a
+quiet interval of at least 0.6 seconds below -55 dBFS that touches the join
+when both flanks contain active audio. Quiet material or joins near the
+track ends can be inconclusive. `--strict-seams` exits 1 if a specified join
+is flagged or inconclusive, or if ordinary structural audio checks fail.
+The signal check does not detect all pops, bad transitions, or rhythmic
+breaks and can flag intentional pauses.
+
+New MusicGen jobs report the same diagnostic automatically at actual stitch
+boundaries in the result and track sidecar. A warning does not discard or
+modify the audio and does not change the existing `validation.ok` decode/
+duration check. Review flagged joins before exporting or sharing a track.
+
 
 Normalisation is level adjustment (peak or EBU R128 loudness), not mastering.
 When the true-peak ceiling stops loudness normalisation from reaching its
@@ -169,10 +185,121 @@ prompt2music library list | search cyberpunk | info TRACK_ID
 prompt2music library export TRACK_ID -o ~/exports -f flac
 prompt2music library reproduce TRACK_ID     # same model, seed and parameters
 prompt2music library remove TRACK_ID [--delete-files]
+prompt2music library bundle FIRST_TRACK SECOND_TRACK -o "Cue set.zip"
 ```
+
+`library bundle` creates a local archive for importing tracks into a DAW or
+handing them off. Pass up to 32 track IDs or unambiguous prefixes in the
+order you want. The ZIP contains numbered 24-bit PCM WAVs at each source's
+sample rate and channel count, plus a technical manifest with durations,
+sizes and SHA-256 hashes. Prompt text, original filenames and paths,
+library IDs, tags and sidecars are not copied into the bundle. This is a
+re-encode, not an exact copy of the source file. Check the audio itself for
+private content and applicable model or source rights before sharing.
+
+Normal use never replaces an existing ZIP; `--force` replaces it only
+after the entire new bundle is built. A failed conversion leaves an
+existing ZIP untouched and does not publish a partial archive. The default
+no-clobber mode needs a filesystem that supports hard links. Allow free
+space for the archive and one staged WAV. The ZIP does not contain DAW
+session settings, edits, timeline offsets, or synced stems unless you
+already supplied aligned source audio.
+
+### Edit a cue and replay the edit
+
+```bash
+prompt2music --json library render TRACK_ID --start .25 --end 1.75 \
+  --fade-in .10 --fade-out .20 --peak -7 -o cue.wav > cue.json
+prompt2music library render --recipe cue.json -o cue-replay.wav
+```
+
+This CPU workflow trims on the source sample grid, applies linear fades to
+the cut, and optionally sets its **sample peak** in dBFS. It does not do
+loudness mastering, rerun a model, or overwrite the source or any existing
+destination. The output is an untagged 24-bit WAV using the source sample
+rate and channels. Keep at most 600 seconds per render. The combined fades
+cannot exceed the kept clip; nearly silent selections cannot be peak-normalized.
+
+The JSON receipt contains a reusable recipe with frame positions, source
+library ID and a SHA-256, plus the output path for this invocation. Share
+only the nested `recipe` object if you do not want to disclose your output
+path. Even the nested recipe requires the original unchanged track to remain
+available in the same library; it is not a portable copy of the audio.
+Replaying writes a separate WAV and ignores the old output path. It does
+not register the derivative or edit the library. The output folder needs
+room for the staged WAV and, when normalizing, one float intermediate;
+no-clobber publishing needs a filesystem that supports hard links.
 
 Reproduction is best effort: the same model revision, seed and parameters do
 not guarantee bit-identical audio across GPUs, drivers or library versions.
+
+
+## Cue projects
+
+```bash
+prompt2music project plan intro-receipt.json outro-receipt.json -o cues.json
+prompt2music project check cues.json
+prompt2music project render cues.json -o cues.zip
+```
+
+Use recipe JSON or receipts from `library render`. Plan order sets the
+order of the numbered WAVs; the same source may supply several separate
+cues. The versioned plan keeps each recipe's local track ID, SHA-256 and
+sample edits, so keep the **plan** private and retain its original tracks.
+The plan and check commands validate source identity and the sample grid,
+not the musical result. Render verifies the sources before and after the
+batch, and publishes only a complete ZIP. Slots are capped at 16 cues and
+30 total minutes. It never replaces an existing project JSON or ZIP.
+
+Preview or revise a plan without modifying the old manifest:
+
+```bash
+prompt2music --json project inspect cues.json
+prompt2music project revise cues.json --take 2 --take 1 --take 2 \
+  --append outro-receipt.json -o revised-cues.json
+prompt2music project render revised-cues.json -o revised-cues.zip
+```
+
+`inspect` shows one-based cue positions and sample-accurate trim/fade
+settings from the manifest, even if the original library is unavailable.
+It does not check sources; use `project check` for that. Local track IDs
+appear only when explicitly requested with `--show-source-ids`; source
+paths and prompts are never printed by inspection. `revise` takes cues in
+the specified order (repeating a position is allowed), then adds any
+appended receipts in order. Without `--take` it keeps all existing cues.
+You can drop an unavailable cue, but every retained or appended source
+must still pass checks before a new manifest is published. The original
+manifest and sources are left untouched.
+
+To spot or export exact cut positions before arranging the WAVs:
+
+```bash
+prompt2music --json project timeline revised-cues.json --sample-rate 48000 \
+  --lead-in .125 --gap .0625 -o cue-sheet.json
+```
+
+The cue sheet names archive WAVs by their order and reports half-open
+sample-frame intervals (the end frame is exclusive) on the chosen timeline
+clock. It starts at zero, applies the optional lead-in and gaps **between**
+cues only, and rounds exact cumulative offsets to the nearest frame
+(ties to even). It flags cues whose source sample rate differs from the
+timeline rate. It never opens the source library, alters the manifest,
+copies source IDs, or renders/resamples audio. Its offsets are a guide for
+arranging the separate WAVs, not a DAW session, mix, or validation of source
+availability. Use `project check` for source verification and
+`project render` for the WAV archive. Output never replaces a cue sheet.
+Spacing inputs support up to six decimal places, up to 600 seconds each;
+the complete timeline is capped at one hour.
+
+The ZIP is the handoff artifact: it contains untagged 24-bit cue WAVs
+plus a technical/checksum manifest, not the project plan, source prompt,
+IDs, or paths. Fixed archive entry timestamps allow byte-identical
+replays on the same rendering environment; that is not guaranteed across
+FFmpeg versions. This workflow does not align cues in a DAW timeline,
+master loudness, or import/register the rendered material into the
+library. No model is needed, and nothing is uploaded. Allow storage for
+the ZIP and one working cue; no-clobber publication needs hard-link
+support on the destination filesystem.
 
 ## Configuration
 

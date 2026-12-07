@@ -34,6 +34,19 @@ python3Packages.buildPythonApplication {
   # ffmpeg/ffprobe are runtime requirements of the audio toolkit.
   makeWrapperArgs = [ "--prefix" "PATH" ":" (lib.makeBinPath [ ffmpeg-headless ]) ];
 
+  postInstall = ''
+    install -Dm644 integrations/quickshell/shell.qml "$out/share/prompt2music/quickshell/shell.qml"
+    install -Dm644 integrations/quickshell/ProjectPanel.qml "$out/share/prompt2music/quickshell/ProjectPanel.qml"
+    install -Dm644 integrations/inir/project-shell.qml "$out/share/prompt2music/inir/project-shell.qml"
+    install -Dm644 -t "$out/share/prompt2music/inir/widget" integrations/inir/widget/*
+    substituteInPlace "$out/share/prompt2music/inir/widget/ProjectWindow.qml" \
+      --replace-fail '|| "prompt2music"' "|| \"$out/bin/prompt2music\""
+    install -Dm755 integrations/inir/prompt2music-project-panel "$out/bin/prompt2music-project-panel"
+    substituteInPlace "$out/bin/prompt2music-project-panel" \
+      --replace-fail '@projectShell@' "$out/share/prompt2music/inir/project-shell.qml" \
+      --replace-fail '#!/usr/bin/env bash' '#!${bash}/bin/bash'
+  '';
+
   nativeCheckInputs = [ python3Packages.pytestCheckHook ffmpeg-headless bash ];
   preCheck = ''
     export HOME=$(mktemp -d)

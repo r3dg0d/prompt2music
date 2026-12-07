@@ -9,12 +9,14 @@ import builtins
 import os
 import sqlite3
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from prompt2music import db, paths
-from prompt2music.errors import JobNotFoundError, ResourceLimitError
+from prompt2music.errors import CancelledError, JobNotFoundError, ResourceLimitError
 
 STATES = ("queued", "loading", "running", "processing", "completed", "failed", "cancelled")
 ACTIVE = ("queued", "loading", "running", "processing")
@@ -89,16 +91,25 @@ class JobStore:
                max_queued: int | None = None) -> str:
         if kind not in KINDS:
             raise ValueError(f"unknown job kind {kind}")
-        if max_queued is not None and self.count_active(source=None) >= max_queued:
-            raise ResourceLimitError(f"job queue is full ({max_queued} active jobs)",
-                                     hint="wait for jobs to finish or cancel some")
         job_id = uuid.uuid4().hex[:12]
         log_path = str(paths.logs_dir() / "jobs" / f"{job_id}.log")
-        self.conn.execute(
-            "INSERT INTO jobs (id, kind, status, source, model, prompt, params, created_at, "
-            "log_path) VALUES (?,?,?,?,?,?,?,?,?)",
-            (job_id, kind, status, source, model, prompt, db.dumps(params), db.now(), log_path),
-        )
+        values = (job_id, kind, status, source, model, prompt, db.dumps(params), db.now(), log_path)
+        sql = ("INSERT INTO jobs (id, kind, status, source, model, prompt, params, created_at, "
+               "log_path) ")
+        if max_queued is None:
+            self.conn.execute(sql + "VALUES (?,?,?,?,?,?,?,?,?)", values)
+        else:
+            # Count and insert in the same write statement so concurrent CLI
+            # and MCP submitters cannot all admit work into the last slot.
+            active_slots = ",".join("?" * len(ACTIVE))
+            cur = self.conn.execute(
+                sql + "SELECT ?,?,?,?,?,?,?,?,? WHERE "
+                f"(SELECT COUNT(*) FROM jobs WHERE status IN ({active_slots})) < ?",
+                (*values, *ACTIVE, max_queued),
+            )
+            if cur.rowcount == 0:
+                raise ResourceLimitError(f"job queue is full ({max_queued} active jobs)",
+                                         hint="wait for jobs to finish or cancel some")
         return job_id
 
     def get(self, job_id: str) -> JobRecord:
@@ -180,6 +191,20 @@ class JobStore:
         row = self.conn.execute("SELECT cancel_requested FROM jobs WHERE id=?",
                                 (job_id,)).fetchone()
         return bool(row and row[0])
+
+    @contextmanager
+    def publication(self, job_id: str) -> Iterator[None]:
+        """Serialize a short artifact commit with competing cancellation requests."""
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            job = self.get(job_id)
+            if job.cancel_requested or job.final:
+                raise CancelledError("cancelled before artifact publication")
+            yield
+            self.conn.execute("COMMIT")
+        except BaseException:
+            self.conn.execute("ROLLBACK")
+            raise
 
     def request_cancel(self, job_id: str) -> JobRecord:
         job = self.get(job_id)

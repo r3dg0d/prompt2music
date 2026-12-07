@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from prompt2music import paths
-from prompt2music._shared.nixos import nixos_ld_library_path
+from prompt2music._shared.nixos import CUDA_DRIVER_OVERRIDE, nixos_ld_library_path
 from prompt2music.config import MusicConfig
 from prompt2music.errors import BackendNotReadyError, ToolMissingError
 
@@ -161,8 +161,9 @@ def worker_env(cfg: MusicConfig, extra: dict[str, str] | None = None) -> dict[st
     env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     if sys.platform.startswith("linux"):
         env["LD_LIBRARY_PATH"] = nixos_ld_library_path(env.get("LD_LIBRARY_PATH", ""))
-        if Path("/run/opengl-driver/lib").exists():
-            env.setdefault("TRITON_LIBCUDA_PATH", "/run/opengl-driver/lib")
+        cuda_driver = env.get(CUDA_DRIVER_OVERRIDE)
+        if cuda_driver or Path("/run/opengl-driver/lib").exists():
+            env.setdefault("TRITON_LIBCUDA_PATH", cuda_driver or "/run/opengl-driver/lib")
     # Weights are local; nothing in a worker may reach the network.
     env["HF_HUB_OFFLINE"] = "1"
     env["TRANSFORMERS_OFFLINE"] = "1"
@@ -195,13 +196,26 @@ class ProbeResult:
 
 
 _PROBE_CODE = r"""
-import importlib.util, json, sys
-mods = sys.argv[1:]
-missing = [m for m in mods if importlib.util.find_spec(m) is None]
-info = {}
-if importlib.util.find_spec("torch") is not None and "--no-torch" not in mods:
+import importlib, json, sys
+
+missing = []
+errors = {}
+loaded = {}
+for name in sys.argv[1:]:
     try:
-        import torch
+        loaded[name] = importlib.import_module(name)
+    except ModuleNotFoundError as exc:
+        if exc.name == name:
+            missing.append(name)
+        else:
+            errors[name] = f"{type(exc).__name__}: {exc}"
+    except Exception as exc:
+        errors[name] = f"{type(exc).__name__}: {exc}"
+
+info = {}
+torch = loaded.get("torch")
+if torch is not None:
+    try:
         info = {"version": torch.__version__, "cuda": torch.cuda.is_available(),
                 "cuda_version": torch.version.cuda,
                 "mps": bool(getattr(torch.backends, "mps", None)
@@ -211,8 +225,9 @@ if importlib.util.find_spec("torch") is not None and "--no-torch" not in mods:
             info["bf16"] = torch.cuda.is_bf16_supported()
     except Exception as exc:
         info = {"error": repr(exc)}
-print(json.dumps({"missing": missing, "torch": info}))
+print(json.dumps({"missing": missing, "errors": errors, "torch": info}))
 """
+
 
 _probe_cache: dict[tuple[str, str], ProbeResult] = {}
 
@@ -236,11 +251,16 @@ def probe(cfg: MusicConfig, backend: str, *, refresh: bool = False,
                 capture_output=True, text=True, timeout=timeout, env=worker_env(cfg),
                 check=False,
             )
+            if proc.returncode != 0:
+                raise ValueError(f"backend probe exited with status {proc.returncode}")
             data = json.loads(proc.stdout.strip().splitlines()[-1])
             missing = list(data["missing"])
-            result = ProbeResult(backend, str(python), source, not missing, missing,
-                                 data.get("torch", {}))
-        except (OSError, subprocess.TimeoutExpired, ValueError, IndexError) as exc:
+            import_errors = data["errors"]
+            error = "; ".join(f"{name}: {detail}" for name, detail in import_errors.items())
+            result = ProbeResult(backend, str(python), source, not missing and not error, missing,
+                                 data["torch"], error=error or None)
+        except (OSError, subprocess.TimeoutExpired, ValueError, IndexError, KeyError, TypeError,
+                AttributeError) as exc:
             result = ProbeResult(backend, str(python), source, False, list(spec.modules),
                                  error=str(exc))
     _probe_cache[key] = result
@@ -252,7 +272,7 @@ def require_backend(cfg: MusicConfig, backend: str) -> Path:
     if not result.ok:
         detail = result.error or f"missing modules: {', '.join(result.missing)}"
         raise BackendNotReadyError(
-            f"backend {backend!r} is not installed ({detail}; python {result.python})",
+            f"backend {backend!r} is not ready ({detail}; python {result.python})",
             hint=f"run `prompt2music backends install {backend}`",
         )
     return Path(result.python)

@@ -19,7 +19,8 @@ import signal
 import subprocess
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -36,7 +37,7 @@ from prompt2music.errors import (
     error_from_dict,
 )
 from prompt2music.gpu import DevicePlan, GpuLock, plan_device
-from prompt2music.manager import ModelManager
+from prompt2music.manager import ModelManager, ensure_model_policy
 from prompt2music.registry import ModelSpec
 
 ProgressFn = Callable[[float | None, str], None]
@@ -226,11 +227,14 @@ class Engine:
         self._loading: WorkerClient | None = None  # worker being started/loaded
         self.gpu_lock_timeout = gpu_lock_timeout
         self._busy = threading.Lock()
+        self._cancel_guard = threading.RLock()
+        self._active_client: WorkerClient | None = None
 
     # -- lifecycle ------------------------------------------------------------
     def load(self, spec: ModelSpec, *, device: str | None = None, precision: str | None = None,
              vram_limit_gb: float | None = None, on_status: ProgressFn | None = None,
              log_path: Path | None = None) -> dict[str, Any]:
+        ensure_model_policy(self.cfg, spec)
         plan = plan_device(self.cfg, spec, device=device, precision=precision,
                            vram_limit_gb=vram_limit_gb)
         current = self.loaded
@@ -324,11 +328,24 @@ class Engine:
                                   hint=f"see {loaded.client.log_path}\n{tail}")
         return loaded
 
+    @contextmanager
+    def _operation(self, loaded: LoadedModel) -> Iterator[None]:
+        with self._busy:
+            with self._cancel_guard:
+                self._active_client = loaded.client
+            try:
+                yield
+            finally:
+                with self._cancel_guard:
+                    self._active_client = None
+                    loaded.client.cancel_settled()
+                    loaded.last_used = time.monotonic()
+
     def generate(self, spec: ModelSpec, request: GenerationRequest, output_dir: Path, *,
                  on_progress: ProgressFn | None = None) -> dict[str, Any]:
         check_request_against(spec.id, spec.capabilities, request)
         loaded = self._client_for(spec)
-        with self._busy:
+        with self._operation(loaded):
             try:
                 data = loaded.client.call(
                     "generate", {"request": request.to_dict(), "output_dir": str(output_dir)},
@@ -341,16 +358,13 @@ class Engine:
                 if not loaded.client.alive:
                     self.unload()
                 raise
-            finally:
-                loaded.client.cancel_settled()
-                loaded.last_used = time.monotonic()
         return data
 
     def separate(self, spec: ModelSpec, input_wav: Path, output_dir: Path,
                  stems: list[str] | None, *, on_progress: ProgressFn | None = None
                  ) -> dict[str, Any]:
         loaded = self._client_for(spec)
-        with self._busy:
+        with self._operation(loaded):
             try:
                 return loaded.client.call(
                     "separate", {"input": str(input_wav), "output_dir": str(output_dir),
@@ -360,9 +374,6 @@ class Engine:
             except CancelledError:
                 self._after_cancel(loaded)
                 raise
-            finally:
-                loaded.client.cancel_settled()
-                loaded.last_used = time.monotonic()
 
     def _after_cancel(self, loaded: LoadedModel) -> None:
         if not loaded.client.alive or loaded.client.forced_stop:
@@ -374,8 +385,10 @@ class Engine:
             # A load cannot be interrupted cooperatively; stop that worker now.
             loading.forced_stop = True
             loading.kill()
-        elif self.loaded is not None:
-            self.loaded.client.cancel(grace)
+        else:
+            with self._cancel_guard:
+                if self._active_client is not None:
+                    self._active_client.cancel(grace)
 
     def status(self) -> dict[str, Any]:
         if self.loaded is None:

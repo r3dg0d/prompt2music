@@ -140,14 +140,14 @@ def render(report: dict[str, Any], console: Any) -> None:
     console.print(f"Recommended Device: {rec['device']}\n")
     if report["backends"]:
         table = Table(title="Backend environments", show_lines=False)
-        for col in ("backend", "ready", "interpreter", "torch", "missing"):
+        for col in ("backend", "ready", "interpreter", "torch", "problem"):
             table.add_column(col)
         for name, b in report["backends"].items():
             torch = b["torch"]
             tdesc = (f"{torch.get('version')} cuda={torch.get('cuda')}" if torch.get("version")
                      else "-")
             table.add_row(name, "[green]yes[/green]" if b["ok"] else "[red]no[/red]",
-                          b["source"], tdesc, ", ".join(b["missing"]))
+                          b["source"], tdesc, b["error"] or ", ".join(b["missing"]))
         console.print(table)
     console.print("Installed Models:")
     if report["installed_models"]:

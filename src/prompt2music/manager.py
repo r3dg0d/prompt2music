@@ -13,6 +13,15 @@ from prompt2music.manifest import Manifest, VerifyReport, dir_size, verify_model
 from prompt2music.registry import ModelSpec, all_models, get_model
 
 
+def ensure_model_policy(cfg: MusicConfig, spec: ModelSpec) -> None:
+    """Apply the user's explicit noncommercial opt-out to model use."""
+    if spec.commercial_use == "no" and not cfg["general"]["allow_noncommercial_models"]:
+        raise SecurityError(
+            f"license policy excludes non-commercial weights for {spec.id} ({spec.license})",
+            hint="general.allow_noncommercial_models is disabled",
+        )
+
+
 @dataclass
 class InstalledModel:
     spec: ModelSpec

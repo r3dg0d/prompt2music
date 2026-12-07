@@ -3,6 +3,14 @@
 All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+
+- Backend readiness checks now reject packages that are installed but cannot be
+  imported, report dependency import errors, and ignore output from failed probes.
+  The diagnostic tone backend no longer loads PyTorch just to check readiness.
+
 ## [0.1.0] - 2026-10-19
 
 ### Added

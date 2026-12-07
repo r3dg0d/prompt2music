@@ -12,6 +12,7 @@ import builtins
 import shutil
 import sqlite3
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +29,9 @@ class Library:
             task: str, params: dict[str, Any], duration: float, sample_rate: int,
             channels: int, seed: int | None, job_id: str | None = None,
             generation: dict[str, Any] | None = None,
-            post_processing: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+            post_processing: list[dict[str, Any]] | None = None,
+            sidecar_writer: Callable[[Path, dict[str, Any]], Path] = write_sidecar,
+            ) -> dict[str, Any]:
         track_id = uuid.uuid4().hex[:10]
         created = db.now()
         sidecar = {
@@ -52,7 +55,7 @@ class Library:
             "reproducibility": "same model revision + seed + parameters; not guaranteed "
                                "bit-identical across hardware or library versions",
         }
-        side = write_sidecar(path, sidecar)
+        side = sidecar_writer(path, sidecar)
         self.conn.execute(
             "INSERT INTO tracks (id, job_id, path, prompt, model, model_revision, task, params, "
             "duration, sample_rate, channels, seed, format, created_at, sidecar) "
@@ -81,13 +84,17 @@ class Library:
         ).fetchall()
         return [self._row(r) for r in rows]
 
-    def get(self, track_id: str) -> dict[str, Any]:
-        rows = self.conn.execute("SELECT * FROM tracks WHERE id LIKE ? || '%'",
-                                 (track_id,)).fetchall()
+    def get(self, track_id: str, *, include_sidecar: bool = True) -> dict[str, Any]:
+        if not track_id:
+            raise MusicError("track not found: empty ID")
+        rows = self.conn.execute(
+            "SELECT * FROM tracks WHERE substr(id, 1, length(?)) = ?", (track_id, track_id),
+        ).fetchall()
         if len(rows) != 1:
             raise MusicError(f"track not found: {track_id}")
         data = self._row(rows[0])
-        data["sidecar_data"] = read_sidecar(data["path"]) if data["exists"] else None
+        if include_sidecar:
+            data["sidecar_data"] = read_sidecar(data["path"]) if data["exists"] else None
         return data
 
     def export(self, track_id: str, dest: Path, *, fmt: str | None = None,

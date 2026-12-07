@@ -89,7 +89,7 @@ class FakeHub:
             dest.parent.mkdir(parents=True, exist_ok=True)
             data = self.repos[repo_id][name]
             if name in self.corrupt:
-                data = b"X" + data[1:]
+                data = bytes([data[0] ^ 1]) + data[1:]
             dest.write_bytes(data)
             self.downloads += 1
         return str(root)

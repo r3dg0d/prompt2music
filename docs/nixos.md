@@ -24,6 +24,21 @@ CUDA backend venvs on NixOS (needs the GPU machine).
 
 ## Flake
 
+This repository tracks `flake.lock`, including the interdependent nixpkgs,
+flake-utils and systems inputs. From a checkout, use a lock-preserving build:
+
+```bash
+nix flake metadata --no-update-lock-file .
+nix build --no-update-lock-file --no-link .#prompt2music
+```
+
+Add `--offline` to both commands when the exact locked inputs and build
+dependencies are already available in the local store/cache. An offline
+failure on a fresh machine is not an instruction to update the lock. Input
+updates are deliberate: review `flake.lock` changes and rerun the package
+checks before committing them. This locks the lightweight Nix CLI/MCP
+package, not separately installed model weights or backend Python venvs.
+
 ```nix
 {
   inputs.prompt2music.url = "github:r3dg0d/prompt2music";
@@ -90,6 +105,14 @@ If `uv` downloads its own CPython and that interpreter cannot run on your
 system, keep the default `backendPython` (a Nix-built Python passed as
 `--python`), or enable `programs.nix-ld` yourself. prompt2music never turns it
 on for you.
+
+For a one-process diagnostic when the active kernel and default NVIDIA
+userspace versions disagree, set `PROMPT2MUSIC_CUDA_DRIVER_LIB_DIR` to the
+trusted library directory containing `libcuda.so.1` from the **matching**
+driver. It takes precedence over `/run/opengl-driver/lib` in workers and
+sets Triton’s library directory unless `TRITON_LIBCUDA_PATH` is already set.
+If GPU inventory fails, run with the matching driver’s `nvidia-smi` first on
+`PATH` as well. This is a process-local workaround, not a driver upgrade.
 
 ## Without flakes
 

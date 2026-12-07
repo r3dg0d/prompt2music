@@ -21,7 +21,7 @@ import tempfile
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from prompt2music.errors import InvalidRequestError, MusicError, ToolMissingError
 
@@ -50,9 +50,10 @@ def ffprobe_bin() -> str:
     return exe
 
 
-def _run(argv: list[str], *, timeout: float = 3600) -> subprocess.CompletedProcess[str]:
+def _run(argv: list[str], *, timeout: float = 3600,
+         stdin: BinaryIO | None = None) -> subprocess.CompletedProcess[str]:
     try:
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+        proc = subprocess.run(argv, stdin=stdin, capture_output=True, text=True, timeout=timeout, check=False)
     except subprocess.TimeoutExpired as exc:
         raise MusicError(f"{Path(argv[0]).name} timed out after {timeout:.0f}s") from exc
     if proc.returncode != 0:
@@ -195,16 +196,37 @@ def levels(path: Path) -> dict[str, float | None]:
     return out
 
 
-def loudness(path: Path) -> dict[str, float]:
+def loudness(path: Path, *, source: BinaryIO | None = None) -> dict[str, float]:
     """EBU R128 integrated loudness / true peak / LRA (loudnorm analysis pass)."""
-    argv = [ffmpeg_bin(), "-hide_banner", "-nostdin", "-i", str(_require_input(path)),
+    if source is None:
+        input_args = ["-i", str(_require_input(path))]
+    else:
+        # The caller has validated and retained the WAV descriptor.
+        source.seek(0)
+        input_args = ["-protocol_whitelist", "pipe", "-f", "wav", "-i", "pipe:0", "-map", "0:a:0"]
+    argv = [ffmpeg_bin(), "-hide_banner", "-nostdin", *input_args,
             "-af", "loudnorm=print_format=json", "-f", "null", "-"]
-    proc = subprocess.run(argv, capture_output=True, text=True, timeout=600, check=False)
+    proc = _run(argv, timeout=600, stdin=source)
     m = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", proc.stderr, re.S)
-    if proc.returncode != 0 or not m:
+    if not m:
         raise MusicError(f"loudness analysis failed for {path}")
-    data = json.loads(m.group(0))
-    return {k: float(v) for k, v in data.items() if k.startswith("input_") or k == "target_offset"}
+    try:
+        data = json.loads(m.group(0))
+        return {k: float(v) for k, v in data.items() if k.startswith("input_") or k == "target_offset"}
+    except (ValueError, TypeError) as exc:
+        raise MusicError("FFmpeg returned invalid loudness metrics") from exc
+
+
+def sample_peak(path: Path) -> float:
+    """Peak in dBFS without quantizing float PCM to 16-bit for analysis."""
+    argv = [ffmpeg_bin(), "-hide_banner", "-nostdin", "-i", str(_require_input(path)),
+            "-map", "0:a:0", "-af", "astats=measure_perchannel=none:measure_overall=Peak_level",
+            "-f", "null", "-"]
+    proc = _run(argv, timeout=90)
+    match = re.search(r"Peak level dB:\s*(-inf|[-+]?\d+(?:\.\d+)?)", proc.stderr)
+    if not match:
+        raise MusicError("could not measure an audio sample peak")
+    return float(match.group(1))
 
 
 def is_silent(path: Path, threshold_db: float = SILENCE_DB) -> bool:
@@ -258,6 +280,26 @@ def convert(src: Path, dest: Path, *, sample_rate: int | None = None,
         extra += ["-ac", str(channels)]
     return _ffmpeg([src], dest, [], overwrite=overwrite, extra=extra, metadata=metadata,
                    bitrate=bitrate)
+
+
+def render_pcm(src: Path, dest: Path, filters: Sequence[str] = (), *,
+               float_pcm: bool = False, timeout: float = 3600) -> Path:
+    """Render untagged PCM (24-bit output or a float work file)."""
+    if src.resolve() == dest.resolve():
+        raise InvalidRequestError("PCM render needs a different output path")
+    argv = [ffmpeg_bin(), "-hide_banner", "-nostdin", "-loglevel", "error", "-y",
+            "-i", str(_require_input(src)), "-map", "0:a:0", "-map_metadata", "-1",
+            "-map_chapters", "-1", "-bitexact"]
+    if filters:
+        argv += ["-af", ",".join(filters)]
+    argv += ["-c:a", "pcm_f32le" if float_pcm else "pcm_s24le", "-f", "wav"]
+    with _AtomicOutput(dest, overwrite=False) as tmp:
+        _run([*argv, str(tmp)], timeout=timeout)
+    return dest
+
+
+def daw_wav(src: Path, dest: Path) -> Path:
+    return render_pcm(src, dest)
 
 
 def derived_path(src: Path, label: str, fmt: str | None = None) -> Path:

@@ -20,11 +20,13 @@ from prompt2music.errors import (
     JobNotFoundError,
     ModelNotInstalledError,
     ResourceLimitError,
+    SecurityError,
     UnsupportedTaskError,
 )
 from prompt2music.jobs import JobStore
 from prompt2music.library import Library
 from prompt2music.manifest import FileEntry, Manifest
+from prompt2music.registry import get_model
 from prompt2music.selection import select_model
 from tests.conftest import needs_ffmpeg
 
@@ -288,3 +290,205 @@ def test_waiting_on_queued_job_without_daemon_fails_fast(music_env):
     job_id = store.create("generate", {})
     with pytest.raises(MusicError, match="daemon is not running"):
         daemon.follow(store, job_id, poll=0.05)
+
+
+def test_queue_admission_checks_limit_in_the_insert(music_env):
+    """The active count must not be a separate read across SQLite connections."""
+    store = JobStore()
+    statements = []
+    store.conn.set_trace_callback(statements.append)
+    first = store.create("generate", {}, max_queued=1)
+    with pytest.raises(ResourceLimitError):
+        store.create("generate", {}, max_queued=1)
+    assert len(statements) == 2
+    assert all(stmt.startswith("INSERT INTO jobs") and "SELECT COUNT(*)" in stmt
+               for stmt in statements)
+    store.request_cancel(first)
+    assert store.create("generate", {}, max_queued=1) != first
+
+
+def test_explicit_and_direct_model_load_obey_noncommercial_opt_out(cfg):
+    spec = get_model("musicgen-small")
+    request = GenerationRequest(prompt="x", model=spec.id)
+    assert select_model(cfg, request, explicit=spec.id).spec == spec
+    cfg.set("general.allow_noncommercial_models", False)
+    with pytest.raises(SecurityError, match="license policy excludes"):
+        select_model(cfg, request, explicit=spec.id)
+    cfg.set("general.default_model", spec.id)
+    with pytest.raises(SecurityError, match="license policy excludes"):
+        select_model(cfg, request)
+    with pytest.raises(SecurityError, match="license policy excludes"):
+        Engine(cfg).load(spec)
+
+
+@needs_ffmpeg
+def test_processing_cancel_does_not_publish_or_kill_warm_worker(cfg, monkeypatch):
+    target = cfg.output_dir / "replace.wav"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"previous audio")
+    side = target.with_suffix(".wav.json")
+    side.write_bytes(b"previous sidecar")
+    store, engine = JobStore(), Engine(cfg)
+    job_id = store.create("generate", tone_params(cfg, output=str(target), overwrite=True),
+                          status="loading")
+    original_validate = service.audio.validate_audio
+
+    def cancel_late(path, **kwargs):
+        assert store.get(job_id).status == "processing"
+        assert target.read_bytes() == b"previous audio"
+        assert side.read_bytes() == b"previous sidecar"
+        assert path != target
+        assert not Library().list()
+        assert JobStore().request_cancel(job_id).cancel_requested
+        return original_validate(path, **kwargs)
+
+    monkeypatch.setattr(service.audio, "validate_audio", cancel_late)
+    try:
+        failed = execute_job(cfg, engine, store, store.get(job_id))
+        assert failed.status == "cancelled" and failed.result is None
+        assert engine.loaded is not None
+        client = engine.loaded.client
+        # A stale cancel while no RPC is active must not schedule a worker kill.
+        engine.cancel(grace=0)
+        assert client._kill_timer is None and client.alive
+        assert target.read_bytes() == b"previous audio" and side.read_bytes() == b"previous sidecar"
+        assert not Library().list()
+        assert not list(target.parent.glob(".prompt2music-pending-*"))
+        assert not (service.paths.cache_dir() / "work" / job_id).exists()
+        monkeypatch.undo()
+        second = store.create("generate", tone_params(cfg), status="loading")
+        resolved = execute_job(cfg, engine, store, store.get(second))
+        assert resolved.status == "completed" and resolved.result["load"]["reused"]
+        assert engine.loaded.client is client
+    finally:
+        engine.unload()
+
+
+@needs_ffmpeg
+def test_failed_publication_restores_overwritten_audio_sidecar_and_index(cfg, monkeypatch):
+    store, engine = JobStore(), Engine(cfg)
+    directory = cfg.output_dir
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / "replacement.wav"
+    original = {target.with_name(f"replacement-{i}.wav{ext}"): f"original {i}{ext}".encode()
+                for i in (1, 2) for ext in ("", ".json")}
+    for path, data in original.items():
+        path.write_bytes(data)
+    put = store.create("generate", tone_params(cfg, output=str(target), overwrite=True, batch_size=2),
+                       status="loading")
+    real_add = Library.add
+
+    def fail_after_second(self, **kwargs):
+        result = real_add(self, **kwargs)
+        if kwargs["path"].name == "replacement-2.wav":
+            raise RuntimeError("injected second publication failure")
+        return result
+
+    monkeypatch.setattr(Library, "add", fail_after_second)
+    try:
+        result = execute_job(cfg, engine, store, store.get(put))
+        assert result.status == "failed" and result.result is None
+        assert not Library().list()
+        assert {p: p.read_bytes() for p in directory.iterdir()} == original
+    finally:
+        engine.unload()
+
+
+@needs_ffmpeg
+def test_late_cancel_cannot_rewrite_a_committed_generation(cfg, monkeypatch):
+    store, engine = JobStore(), Engine(cfg)
+    job_id = store.create("generate", tone_params(cfg), status="loading")
+    real_add = Library.add
+    threads = []
+    cancellation_results = []
+
+    def competing_cancel(self, **kwargs):
+        assert not Library().list()  # another connection cannot see uncommitted tracks
+        entered = threading.Event()
+
+        def cancel():
+            other = JobStore()
+            entered.set()
+            cancellation_results.append(other.request_cancel(job_id))
+
+        thread = threading.Thread(target=cancel, daemon=True)
+        threads.append(thread)
+        thread.start()
+        assert entered.wait(2)
+        return real_add(self, **kwargs)
+
+    monkeypatch.setattr(Library, "add", competing_cancel)
+    try:
+        result = execute_job(cfg, engine, store, store.get(job_id))
+        for thread in threads:
+            thread.join(timeout=3)
+        assert result.status == "completed"
+        assert len(cancellation_results) == 1
+        assert cancellation_results[0].status == "completed"
+        assert not cancellation_results[0].cancel_requested
+        assert len(Library().list()) == 1
+    finally:
+        engine.unload()
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("scenario", ["existing", "bad_audio", "late_race", "cancel", "ok"])
+def test_stem_batch_only_publishes_complete_verified_set(cfg, tmp_path, monkeypatch, scenario):
+    import shutil
+    import wave
+
+    src, dest = tmp_path / "source.wav", tmp_path / "stems"
+    with wave.open(str(src), "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        wav.writeframes(b"\x00\x10" * 4000)
+    dest.mkdir()
+    if scenario == "existing":
+        (dest / "vocals.wav").write_bytes(b"keep")
+    job_store, engine = JobStore(), Engine(cfg)
+    job_id = job_store.create("separate", {"input_audio": str(src), "output_dir": str(dest)},
+                              status="loading")
+    monkeypatch.setattr(engine, "load", lambda *_a, **_kw: None)
+
+    def separate(_spec, wav, output_dir, *_args, **_kwargs):
+        output_dir.mkdir()
+        drums, vocals = output_dir / "drums.wav", output_dir / "vocals.wav"
+        shutil.copyfile(wav, drums)
+        if scenario == "bad_audio":
+            vocals.write_bytes(b"bad")
+        else:
+            shutil.copyfile(wav, vocals)
+        return {"stems": {"drums": str(drums), "vocals": str(vocals)}}
+
+    monkeypatch.setattr(engine, "separate", separate)
+    original_info, original_link = service.audio.info, os.link
+
+    def scan(path):
+        if scenario == "cancel" and path.name == "vocals.wav":
+            assert JobStore().request_cancel(job_id).cancel_requested
+        return original_info(path)
+
+    def link(source, output, *args, **kwargs):
+        if scenario == "late_race" and Path(output) == dest / "vocals.wav":
+            Path(output).write_bytes(b"competing file")
+        return original_link(source, output, *args, **kwargs)
+
+    monkeypatch.setattr(service.audio, "info", scan)
+    monkeypatch.setattr(os, "link", link)
+    before = src.read_bytes()
+    result = execute_job(cfg, engine, job_store, job_store.get(job_id))
+    assert src.read_bytes() == before
+    assert not list(dest.glob(".prompt2music-separate-*"))
+    assert not (service.paths.cache_dir() / "work" / job_id).exists()
+    if scenario == "ok":
+        assert result.status == "completed"
+        assert set(result.result["stems"]) == {"drums", "vocals"}
+        assert (dest / "vocals.wav").is_file() and (dest / "drums.wav").is_file()
+    else:
+        assert result.status == ("cancelled" if scenario == "cancel" else "failed")
+        assert result.result is None and not (dest / "drums.wav").exists()
+        if scenario in ("existing", "late_race"):
+            assert (dest / "vocals.wav").read_bytes() == (
+                b"keep" if scenario == "existing" else b"competing file"
+            )
+        else:
+            assert not list(dest.iterdir())

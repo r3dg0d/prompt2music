@@ -71,6 +71,24 @@ def test_mcp_entry_points(capsys):
     assert "aimusic-mcp" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("prog", ["prompt2music-mcp", "aimusic-mcp"])
+def test_mcp_reports_missing_optional_sdk(prog, music_env, monkeypatch, capsys):
+    for name in tuple(sys.modules):
+        if name.startswith("mcp."):
+            monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setitem(sys.modules, "mcp", None)
+
+    with pytest.raises(SystemExit) as exc:
+        mcp_main([], prog=prog)
+
+    assert exc.value.code == 2
+    out, err = capsys.readouterr()
+    assert not out
+    assert "the MCP SDK is not installed" in err
+    assert "pip install 'prompt2music[mcp]'" in err
+    assert "Traceback" not in err
+
+
 def test_console_scripts_declared():
     text = (Path(__file__).parents[1] / "pyproject.toml").read_text()
     for name in ("prompt2music", "aimusic", "prompt2music-mcp", "aimusic-mcp"):

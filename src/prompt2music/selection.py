@@ -17,7 +17,7 @@ from prompt2music.backends.base import GenerationRequest, check_request_against
 from prompt2music.config import MusicConfig
 from prompt2music.errors import ModelNotInstalledError, MusicError
 from prompt2music.gpu import plan_device
-from prompt2music.manager import ModelManager
+from prompt2music.manager import ModelManager, ensure_model_policy
 from prompt2music.registry import ModelSpec, get_model, models_for_task
 
 WEIGHTS = {"fast": (1, 2), "balanced": (1, 1), "best": (2, 1)}  # (quality, speed)
@@ -41,7 +41,9 @@ def select_model(cfg: MusicConfig, request: GenerationRequest, *, explicit: str 
                  check_env: bool = True) -> Selection:
     choice = explicit or cfg["general"]["default_model"]
     if choice and choice != "auto":
-        return Selection(get_model(choice), automatic=False, reasons=["explicitly requested"])
+        spec = get_model(choice)
+        ensure_model_policy(cfg, spec)
+        return Selection(spec, automatic=False, reasons=["explicitly requested"])
     manager = manager or ModelManager(cfg)
     pref = quality or cfg["general"]["quality"]
     wq, ws = WEIGHTS.get(pref, WEIGHTS["balanced"])
@@ -51,11 +53,9 @@ def select_model(cfg: MusicConfig, request: GenerationRequest, *, explicit: str 
     for spec in models_for_task(request.task):
         try:
             check_request_against(spec.id, spec.capabilities, request)
+            ensure_model_policy(cfg, spec)
         except MusicError as exc:
             rejected[spec.id] = str(exc)
-            continue
-        if spec.commercial_use == "no" and not cfg["general"]["allow_noncommercial_models"]:
-            rejected[spec.id] = f"license policy excludes non-commercial weights ({spec.license})"
             continue
         try:
             plan_device(cfg, spec, device=device, vram_limit_gb=vram_limit_gb)

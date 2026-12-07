@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# This launcher only opens the inspector, never the generation panel or a job.
+set -eu
+if [ "$#" -ne 0 ]; then
+    printf '%s\n' 'Usage: prompt2music-project-panel (takes no arguments)' >&2
+    exit 2
+fi
+shell="${PROMPT2MUSIC_QUICKSHELL:-}"
+if [ -z "$shell" ]; then
+    shell="$(command -v quickshell || command -v qs || true)"
+fi
+if [ -z "$shell" ] || ! command -v "$shell" >/dev/null; then
+    printf '%s\n' 'Quickshell is not available. Install it or set PROMPT2MUSIC_QUICKSHELL.' >&2
+    exit 1
+fi
+exec "$shell" --no-duplicate --path '@projectShell@'

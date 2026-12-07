@@ -281,6 +281,10 @@ def build_parser(prog: str = "prompt2music") -> argparse.ArgumentParser:
     p = asub.add_parser("validate", help="decode / silence / duration checks")
     p.add_argument("file")
     p.add_argument("--expect-duration", type=float)
+    p.add_argument("--seam", type=float, action="append", metavar="SECONDS",
+                   help="measure quiet gaps at a known join (repeatable)")
+    p.add_argument("--strict-seams", action="store_true",
+                   help="exit 1 if a seam check fails or cannot establish continuity")
     p = asub.add_parser("convert")
     p.add_argument("input")
     p.add_argument("output")
@@ -393,12 +397,102 @@ def build_parser(prog: str = "prompt2music") -> argparse.ArgumentParser:
     p.add_argument("-o", "--output", default=".")
     p.add_argument("-f", "--format", choices=["wav", "flac", "mp3", "ogg", "opus"])
     p.add_argument("--force", action="store_true")
+    p = lbsub.add_parser("render", help="render a reusable trim/fade/peak recipe to a new WAV")
+    p.add_argument("track_id", nargs="?", metavar="TRACK")
+    p.add_argument("--recipe", help="replay an edit recipe or a saved JSON result")
+    p.add_argument("--start", type=float, help="source start in seconds (default: 0)")
+    p.add_argument("--end", type=float, help="source end in seconds (default: track duration)")
+    p.add_argument("--fade-in", type=float, help="fade in after trimming, in seconds")
+    p.add_argument("--fade-out", type=float, help="fade out after trimming, in seconds")
+    p.add_argument("--peak", type=float, metavar="DBFS", help="sample peak after the fades")
+    p.add_argument("-o", "--output", required=True, metavar="OUTPUT.wav")
+    p = lbsub.add_parser("bundle", help="package 24-bit WAVs and checksums for a DAW")
+    p.add_argument("track_ids", nargs="+", metavar="TRACK")
+    p.add_argument("-o", "--output", required=True, metavar="OUTPUT.zip")
+    p.add_argument("--force", action="store_true", help="atomically replace an existing archive")
     p = lbsub.add_parser("reproduce", help="regenerate with the same model/seed/params")
     p.add_argument("track_id")
     p.add_argument("-o", "--output")
     p = lbsub.add_parser("remove")
     p.add_argument("track_id")
     p.add_argument("--delete-files", action="store_true")
+
+    pp = sub.add_parser("project", help="manage ordered audio cue plans")
+    psub = pp.add_subparsers(dest="project_cmd", metavar="ACTION", required=True)
+    p = psub.add_parser("plan", help="save ordered edit recipes to a checked project manifest")
+    p.add_argument("recipes", nargs="+", metavar="RECIPE.json")
+    p.add_argument("-o", "--output", required=True, metavar="PROJECT.json")
+    p = psub.add_parser("inspect", help="list cue timing without opening the source library")
+    p.add_argument("manifest", metavar="PROJECT.json")
+    p.add_argument("--show-source-ids", action="store_true", help="include local library track IDs")
+    p = psub.add_parser("timeline", help="preview or save a sample-accurate cue sheet")
+    p.add_argument("manifest", metavar="PROJECT.json")
+    p.add_argument("--sample-rate", type=int, default=48000, metavar="HZ")
+    p.add_argument("--lead-in", default="0", metavar="SECONDS")
+    p.add_argument("--gap", default="0", metavar="SECONDS")
+    p.add_argument("-o", "--output", metavar="TIMELINE.json")
+    p = psub.add_parser("mix", help="render the cue timeline to a new stereo WAV")
+    p.add_argument("manifest", metavar="PROJECT.json")
+    p.add_argument("--sample-rate", type=int, default=48000, metavar="HZ")
+    p.add_argument("--lead-in", default="0", metavar="SECONDS")
+    p.add_argument("--gap", default="0", metavar="SECONDS")
+    p.add_argument("-o", "--output", required=True, metavar="OUTPUT.wav")
+    p.add_argument("--peak-ceiling-dbfs", type=float,
+                   help="attenuate the full mix only if its sample peak exceeds this ceiling")
+    p = psub.add_parser("stems", help="export DAW-ready cue tracks aligned to project zero")
+    p.add_argument("manifest", metavar="PROJECT.json")
+    p.add_argument("--sample-rate", type=int, default=48000, metavar="HZ")
+    p.add_argument("--lead-in", default="0", metavar="SECONDS")
+    p.add_argument("--gap", default="0", metavar="SECONDS")
+    p.add_argument("-o", "--output", required=True, metavar="OUTPUT.zip")
+    p = psub.add_parser("verify-stems", help="verify an exported stem ZIP without extracting it")
+    p.add_argument("bundle", metavar="STEMS.zip")
+    p.add_argument("--sha256", help="check the entire ZIP against a digest obtained separately")
+    p = psub.add_parser("unpack-stems", help="verify and unpack a pinned stem ZIP to a new directory")
+    p.add_argument("bundle", metavar="STEMS.zip")
+    p.add_argument("--sha256", required=True, help="trusted digest obtained separately from this ZIP")
+    p.add_argument("-o", "--output", required=True, metavar="DIRECTORY")
+    p = psub.add_parser("mix-qc", help="check a WAV against the cue timeline without opening sources")
+    p.add_argument("manifest", metavar="PROJECT.json")
+    p.add_argument("wav", metavar="OUTPUT.wav")
+    p.add_argument("--sample-rate", type=int, default=48000, metavar="HZ")
+    p.add_argument("--lead-in", default="0", metavar="SECONDS")
+    p.add_argument("--gap", default="0", metavar="SECONDS")
+    p.add_argument("--strict", action="store_true", help="exit nonzero if the waveform checks fail")
+    p.add_argument("--loudness", action="store_true", help="measure whole-mix EBU R128 loudness and true peak with FFmpeg")
+    p = psub.add_parser("revise", help="save a reordered or extended project as a new manifest")
+    p.add_argument("manifest", metavar="PROJECT.json")
+    p.add_argument("--take", type=int, action="append", metavar="POSITION",
+                   help="select one-based positions in order (repeatable; default: keep all)")
+    p.add_argument("--append", action="append", default=[], metavar="RECIPE.json",
+                   help="append a new cue recipe or library render receipt (repeatable)")
+    p.add_argument("-o", "--output", required=True, metavar="NEW-PROJECT.json")
+    p = psub.add_parser("trim", help="trim or fade a cue in a new project manifest")
+    p.add_argument("manifest", metavar="PROJECT.json")
+    p.add_argument("position", type=int, metavar="CUE")
+    p.add_argument("--start-frame", type=int, help="start relative to the existing cue (inclusive)")
+    p.add_argument("--end-frame", type=int, help="end relative to the existing cue (exclusive)")
+    p.add_argument("--fade-in-frames", type=int, help="new fade-in length on the cue's source grid")
+    p.add_argument("--fade-out-frames", type=int, help="new fade-out length on the cue's source grid")
+    p.add_argument("-o", "--output", required=True, metavar="NEW-PROJECT.json")
+    p = psub.add_parser("split", help="split one cue into two in a separate project")
+    p.add_argument("manifest", metavar="PROJECT.json")
+    p.add_argument("position", type=int, metavar="CUE")
+    p.add_argument("--at-frame", type=int, required=True, help="cut relative to the selected cue")
+    p.add_argument("-o", "--output", required=True, metavar="NEW-PROJECT.json")
+    p = psub.add_parser("space", help="save or clear an exact gap before a project cue")
+    p.add_argument("manifest", metavar="PROJECT.json")
+    p.add_argument("position", type=int, metavar="CUE")
+    override = p.add_mutually_exclusive_group(required=True)
+    override.add_argument("--gap-frames", type=int, help="silent frames before the cue (0 is explicit)")
+    override.add_argument("--clear", action="store_true", help="use the export's default spacing again")
+    p.add_argument("--gap-rate", type=int, help="sample rate of --gap-frames (default 48000)")
+    p.add_argument("-o", "--output", required=True, metavar="NEW-PROJECT.json")
+    p = psub.add_parser("check", help="verify the project sources and recipe bounds")
+    p.add_argument("manifest", metavar="PROJECT.json")
+    p = psub.add_parser("render", help="render cues to a new metadata-stripped ZIP")
+    p.add_argument("manifest", metavar="PROJECT.json")
+    p.add_argument("-o", "--output", required=True, metavar="OUTPUT.zip")
 
     cp = sub.add_parser("config", help="show and edit configuration")
     csub = cp.add_subparsers(dest="config_cmd", metavar="ACTION")
@@ -527,6 +621,20 @@ def _render_result(ctx: Ctx, result: dict[str, Any]) -> None:
     for out in result["outputs"]:
         for problem in out["validation"]["problems"]:
             ctx.warn(f"{Path(out['path']).name}: {problem}")
+        seams = out["validation"].get("seam_checks")
+        if seams is None or seams["ok"]:
+            continue
+        name = Path(out["path"]).name
+        if seams.get("error"):
+            ctx.warn(f"{name}: seam check unavailable ({seams['error']})")
+        for seam in seams["seams"]:
+            at = seam["seam_seconds"]
+            if seam["status"] == "quiet_gap":
+                seconds = seam["quiet_intervals"][0]["duration_seconds"]
+                ctx.warn(f"{name}: {seconds:g}s quiet gap near the {at:g}s join; review the audio")
+            elif seam["status"] == "insufficient_active_audio":
+                ctx.warn(f"{name}: not enough active audio to evaluate the {at:g}s join")
+
 
 
 def _error_from_job(job: Any) -> MusicError:
@@ -1077,12 +1185,13 @@ def cmd_backends(ctx: Ctx, args: argparse.Namespace) -> int:
             ctx.emit(rows)
             return 0
         table = Table(title="Backend environments")
-        for col in ("backend", "ready", "python", "missing", "upstream"):
+        for col in ("backend", "ready", "python", "problem", "upstream"):
             table.add_column(col)
         for name, row in rows.items():
             spec = envs.BACKEND_ENVS[name]
             table.add_row(name, "[green]yes[/green]" if row["ok"] else "[red]no[/red]",
-                          f"{row['python']} ({row['source']})", ", ".join(row["missing"]),
+                          f"{row['python']} ({row['source']})",
+                          row["error"] or ", ".join(row["missing"]),
                           spec.git_url or ", ".join(spec.packages) or "-")
         ctx.out.print(table)
         return 0
@@ -1108,7 +1217,8 @@ def cmd_backends(ctx: Ctx, args: argparse.Namespace) -> int:
             ctx.ok(f"{args.backend} backend ready ({result.python})"
                    + (f" at upstream {rev[:12]}" if rev else ""))
         else:
-            ctx.err.print(f"[red]✖[/red] still missing: {', '.join(result.missing)}")
+            detail = result.error or f"missing modules: {', '.join(result.missing)}"
+            ctx.err.print(f"[red]✖[/red] backend not ready: {detail}")
         return 0 if result.ok else 2
     raise InvalidRequestError(f"unknown backends action {action}")
 
@@ -1192,7 +1302,13 @@ def cmd_audio(ctx: Ctx, args: argparse.Namespace) -> int:
         if args.loudness:
             result["loudness"] = A.loudness(src)
     elif action == "validate":
+        if args.strict_seams and not args.seam:
+            raise InvalidRequestError("--strict-seams requires at least one --seam")
         result = A.validate_audio(src, expected_duration=args.expect_duration)
+        if args.seam:
+            from prompt2music.seams import inspect
+
+            result["seam_checks"] = inspect(src, args.seam)
     elif action == "convert":
         dest = A.convert(src, Path(args.output).expanduser(), sample_rate=args.sample_rate,
                          channels=args.channels, bitrate=args.bitrate,
@@ -1249,6 +1365,8 @@ def cmd_audio(ctx: Ctx, args: argparse.Namespace) -> int:
         ctx.ok(f"wrote {result['output']}")
     else:
         ctx.out.print_json(json.dumps(result, default=str))
+    if action == "validate" and args.strict_seams:
+        return int(not (result["ok"] and result["seam_checks"]["ok"]))
     return 0
 
 
@@ -1423,6 +1541,39 @@ def cmd_library(ctx: Ctx, args: argparse.Namespace) -> int:
         else:
             ctx.ok(f"exported to {data['exported']}")
         return 0
+    if action == "render":
+        from prompt2music.recipes import EditRecipe, create_recipe, render
+
+        if args.recipe is not None:
+            if args.track_id is not None or any(value is not None for value in (
+                args.start, args.end, args.fade_in, args.fade_out, args.peak,
+            )):
+                raise InvalidRequestError("--recipe cannot be combined with a track or edit flags")
+            recipe = EditRecipe.read(Path(args.recipe).expanduser())
+        elif args.track_id is not None:
+            recipe = create_recipe(
+                lib, args.track_id, start=args.start if args.start is not None else 0,
+                end=args.end, fade_in=args.fade_in if args.fade_in is not None else 0,
+                fade_out=args.fade_out if args.fade_out is not None else 0, peak_dbfs=args.peak,
+            )
+        else:
+            raise InvalidRequestError("give a library track ID or --recipe")
+        data = render(lib, recipe, Path(args.output).expanduser())
+        if ctx.json:
+            ctx.emit(data)
+        else:
+            ctx.ok(f"rendered {data['duration_frames']} frames to {data['output']}")
+        return 0
+    if action == "bundle":
+        from prompt2music.bundle import export_bundle
+
+        data = export_bundle(lib, args.track_ids, Path(args.output).expanduser(),
+                             overwrite=args.force)
+        if ctx.json:
+            ctx.emit(data)
+        else:
+            ctx.ok(f"exported {len(data['tracks'])} track(s) to {data['bundle']}")
+        return 0
     if action == "reproduce":
         from prompt2music import service
 
@@ -1447,6 +1598,163 @@ def cmd_library(ctx: Ctx, args: argparse.Namespace) -> int:
             ctx.ok(f"removed {data['removed']}")
         return 0
     raise InvalidRequestError(f"unknown library action {action}")
+
+
+def cmd_project(ctx: Ctx, args: argparse.Namespace) -> int:
+    from prompt2music.library import Library
+    from prompt2music.project import Project
+
+    action = args.project_cmd
+    if action == "verify-stems":
+        from prompt2music.stem_verify import verify_stems
+
+        result = verify_stems(Path(args.bundle).expanduser(), expected_sha256=args.sha256)
+        if ctx.json:
+            ctx.emit(result)
+        else:
+            ctx.ok(f"verified {len(result['stems'])} aligned stem(s) at {result['sample_rate']} Hz")
+        return 0
+    if action == "unpack-stems":
+        from prompt2music.stem_verify import unpack_stems
+
+        result = unpack_stems(Path(args.bundle).expanduser(), Path(args.output).expanduser(), expected_sha256=args.sha256)
+        if ctx.json:
+            ctx.emit(result)
+        else:
+            ctx.ok(f"unpacked {len(result['stems'])} verified, zero-origin stems at {result['sample_rate']} Hz")
+        return 0
+    if action == "mix-qc":
+        result = Project.read(Path(args.manifest).expanduser()).mix_qc(
+            Path(args.wav).expanduser(), sample_rate=args.sample_rate, lead=args.lead_in, gap=args.gap,
+            measure_loudness=args.loudness,
+        )
+        if ctx.json:
+            ctx.emit(result)
+        else:
+            rows = []
+            for c in result["cues"]:
+                peak = c["sample_peak_dbfs"]
+                rows.append((str(c["position"]), "silent" if peak is None else f"{peak:.4f}",
+                             str(c["full_scale_samples"]),
+                             "silent" if c["gap_after_is_silent"] else "not silent"))
+            _print_table(ctx, "Mix waveform QC", ("cue", "peak dBFS", "full-scale samples",
+                                                 "gap after"), rows)
+            ctx.out.print("QC passed" if result["passed"] else "QC found waveform issues")
+            if not result["lead_in_is_silent"]:
+                ctx.out.print("Lead-in is not digitally silent")
+            if "loudness" in result:
+                levels = result["loudness"]
+                readings = ("not measurable" if value is None else f"{value:.2f} {unit}"
+                            for value, unit in zip(levels.values(), ("LUFS", "dBTP", "LU"), strict=True))
+                _print_table(ctx, "Whole-mix loudness", ("Integrated", "True peak", "Range"), [tuple(readings)])
+        return int(args.strict and not result["passed"])
+    if action == "timeline":
+        from prompt2music.project import save_timeline
+
+        result = Project.read(Path(args.manifest).expanduser()).timeline(
+            sample_rate=args.sample_rate, lead=args.lead_in, gap=args.gap,
+        )
+        if args.output:
+            save_timeline(result, Path(args.output).expanduser())
+        if ctx.json:
+            ctx.emit(result)
+        else:
+            rate = result["sample_rate"]
+            rows = [(str(c["position"]), c["export_file"], str(c["timeline_start_frame"]),
+                     str(c["timeline_end_frame"]), str(c["gap_after_frames"]),
+                     f"{c['source_sample_rate']} Hz" +
+                     (" (resample)" if c["resample_for_timeline"] else ""))
+                    for c in result["cues"]]
+            _print_table(ctx, f"Cue timeline · {rate} Hz · offsets in sample frames",
+                         ("cue", "file", "start", "end", "gap after", "source rate"), rows)
+            ctx.out.print("Source files not checked or rendered. End frames are exclusive.")
+            if args.output:
+                ctx.ok(f"wrote cue sheet to {args.output}")
+        return 0
+    if action == "inspect":
+        result = Project.read(Path(args.manifest).expanduser()).inspect(
+            show_source_ids=args.show_source_ids,
+        )
+        if ctx.json:
+            ctx.emit(result)
+        else:
+            heading = ("cue", "source cut", "duration", "fade in/out", "peak")
+            spaced = "gap_before" in result["cues"][0]
+            if spaced:
+                heading += ("gap before",)
+            if args.show_source_ids:
+                heading += ("track ID",)
+            rows = []
+            for cue in result["cues"]:
+                sr = cue["sample_rate"]
+                peak = cue["peak_dbfs"]
+                row = (str(cue["position"]),
+                       f"{cue['start_frame']/sr:.3f}–{cue['end_frame']/sr:.3f}s",
+                       f"{cue['duration_frames']/sr:.3f}s",
+                       f"{cue['fade_in_frames']/sr:.3f}/{cue['fade_out_frames']/sr:.3f}s",
+                       "none" if peak is None else f"{peak:g} dBFS")
+                if spaced:
+                    slot = cue["gap_before"]
+                    row += ((f"{slot['frames']} @ {slot['sample_rate']} Hz" if slot else "default"),)
+                rows.append(row + ((cue["source_track_id"],) if args.show_source_ids else ()))
+            _print_table(ctx, "Cue plan (sources not checked)", heading, rows)
+        return 0
+    lib = Library()
+    if action == "plan":
+        project = Project.collect(Path(p).expanduser() for p in args.recipes)
+        result = project.save(lib, Path(args.output).expanduser())
+        message = f"saved {result['cue_count']} cue(s) to {result['project']}"
+    else:
+        project = Project.read(Path(args.manifest).expanduser())
+        if action == "check":
+            result = project.check(lib)
+            message = f"verified sources for {result['cue_count']} cue(s)"
+        elif action == "revise":
+            revised = project.revise(args.take, (Path(p).expanduser() for p in args.append))
+            result = revised.save(lib, Path(args.output).expanduser())
+            message = f"saved {result['cue_count']} revised cue(s) to {result['project']}"
+        elif action == "trim":
+            trimmed = project.trim(args.position, start=args.start_frame, end=args.end_frame,
+                                   fade_in=args.fade_in_frames, fade_out=args.fade_out_frames)
+            result = trimmed.save(lib, Path(args.output).expanduser())
+            updated = trimmed.inspect()["cues"][args.position - 1]
+            result["edited_cue"] = updated
+            message = f"saved edited cue {args.position} to {result['project']}"
+        elif action == "split":
+            split = project.split(args.position, at_frame=args.at_frame)
+            result = split.save(lib, Path(args.output).expanduser())
+            result["split_cues"] = split.inspect()["cues"][args.position - 1:args.position + 1]
+            message = f"split cue {args.position} in {result['project']}"
+        elif action == "space":
+            if args.clear and args.gap_rate is not None:
+                raise InvalidRequestError("--gap-rate requires --gap-frames")
+            slot = None if args.clear else (args.gap_frames,
+                                          48000 if args.gap_rate is None else args.gap_rate)
+            spaced = project.space(args.position, slot)
+            result = spaced.save(lib, Path(args.output).expanduser())
+            result["position"] = args.position
+            result["gap_before"] = spaced.inspect()["cues"][args.position - 1].get("gap_before")
+            message = f"saved cue {args.position} placement in {result['project']}"
+        elif action == "stems":
+            result = project.stems(lib, Path(args.output).expanduser(),
+                                   sample_rate=args.sample_rate, lead=args.lead_in, gap=args.gap)
+            message = f"exported {len(result['stems'])} cue track(s) to {result['bundle']}"
+        elif action == "mix":
+            result = project.mix(lib, Path(args.output).expanduser(), sample_rate=args.sample_rate,
+                                 lead=args.lead_in, gap=args.gap, peak_ceiling=args.peak_ceiling_dbfs)
+            message = f"rendered stereo timeline to {result['output']}"
+            if "sample_peak_ceiling" in result:
+                gain = result["sample_peak_ceiling"]["gain_db"]
+                message += f" (sample-peak gain {gain:+.2f} dB)"
+        else:
+            result = project.render(lib, Path(args.output).expanduser())
+            message = f"rendered {result['cue_count']} cue(s) to {result['bundle']}"
+
+    if ctx.json:
+        ctx.emit(result)
+    else:
+        ctx.ok(message)
+    return 0
 
 
 def cmd_config(ctx: Ctx, args: argparse.Namespace) -> int:
@@ -1536,7 +1844,8 @@ COMMANDS: dict[str, Handler] = {
     "soundtrack": cmd_soundtrack, "enhance": cmd_enhance, "presets": cmd_presets,
     "lyrics": cmd_lyrics, "models": cmd_models, "backends": cmd_backends, "stems": cmd_stems,
     "audio": cmd_audio, "jobs": cmd_jobs, "daemon": cmd_daemon, "benchmark": cmd_benchmark,
-    "library": cmd_library, "config": cmd_config, "mcp": cmd_mcp, "completion": cmd_completion,
+    "library": cmd_library, "project": cmd_project, "config": cmd_config,
+    "mcp": cmd_mcp, "completion": cmd_completion,
 }
 
 

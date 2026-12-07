@@ -64,6 +64,8 @@ in
       description = "Extra libraries exposed to backend venvs via AI_MEDIA_EXTRA_LD_PATH.";
     };
 
+    widget.enable = lib.mkEnableOption "the optional read-only iNiR Project inspector";
+
     daemon.enable = lib.mkEnableOption "the prompt2music job daemon as a systemd user service";
 
     mcp.writeClientConfig = lib.mkOption {
@@ -76,40 +78,54 @@ in
     };
   };
 
-  config = lib.mkIf cfg.enable {
-    home.packages = [ cfg.package pkgs.ffmpeg pkgs.uv pkgs.git ];
-    home.sessionVariables = envVars;
+  config = lib.mkMerge [
+    (lib.mkIf (cfg.enable || cfg.widget.enable) { home.packages = [ cfg.package ]; })
+    (lib.mkIf cfg.widget.enable {
+      assertions = [{
+        assertion = config.xdg.enable;
+        message = "The Prompt2Music iNiR widget requires xdg.enable = true.";
+      }];
+      xdg.configFile."inir/widgets/prompt2music" = {
+        source = "${cfg.package}/share/prompt2music/inir/widget";
+        force = false;
+        recursive = false;
+      };
+    })
+    (lib.mkIf cfg.enable {
+      home.packages = [ pkgs.ffmpeg pkgs.uv pkgs.git ];
+      home.sessionVariables = envVars;
 
-    xdg.configFile."ai-media/prompt2music.toml" = lib.mkIf (cfg.settings != { }) {
-      source = tomlFormat.generate "prompt2music.toml" cfg.settings;
-    };
+      xdg.configFile."ai-media/prompt2music.toml" = lib.mkIf (cfg.settings != { }) {
+        source = tomlFormat.generate "prompt2music.toml" cfg.settings;
+      };
 
-    xdg.configFile."ai-media/prompt2music-mcp.json" = lib.mkIf cfg.mcp.writeClientConfig {
-      text = builtins.toJSON {
-        mcpServers.prompt2music = {
-          command = "${cfg.package}/bin/prompt2music-mcp";
-          args = [ ];
+      xdg.configFile."ai-media/prompt2music-mcp.json" = lib.mkIf cfg.mcp.writeClientConfig {
+        text = builtins.toJSON {
+          mcpServers.prompt2music = {
+            command = "${cfg.package}/bin/prompt2music-mcp";
+            args = [ ];
+          };
         };
       };
-    };
 
-    systemd.user.services.prompt2music = lib.mkIf cfg.daemon.enable {
-      Unit = {
-        Description = "prompt2music job daemon";
-        After = [ "default.target" ];
+      systemd.user.services.prompt2music = lib.mkIf cfg.daemon.enable {
+        Unit = {
+          Description = "prompt2music job daemon";
+          After = [ "default.target" ];
+        };
+        Service = {
+          ExecStart = "${cfg.package}/bin/prompt2music daemon run --idle-exit 0";
+          Restart = "on-failure";
+          RestartSec = 5;
+          Environment = [
+            "PATH=${runtimePath}"
+            "AI_MEDIA_EXTRA_LD_PATH=${wheelLibs}"
+            "PROMPT2MUSIC_ENV_PYTHON=${cfg.backendPython}/bin/python3"
+            "PYTHONUNBUFFERED=1"
+          ];
+        };
+        Install.WantedBy = [ "default.target" ];
       };
-      Service = {
-        ExecStart = "${cfg.package}/bin/prompt2music daemon run --idle-exit 0";
-        Restart = "on-failure";
-        RestartSec = 5;
-        Environment = [
-          "PATH=${runtimePath}"
-          "AI_MEDIA_EXTRA_LD_PATH=${wheelLibs}"
-          "PROMPT2MUSIC_ENV_PYTHON=${cfg.backendPython}/bin/python3"
-          "PYTHONUNBUFFERED=1"
-        ];
-      };
-      Install.WantedBy = [ "default.target" ];
-    };
-  };
+    })
+  ];
 }
